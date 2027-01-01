@@ -34,172 +34,275 @@ options(width = 90)
 
 # Load Libraries
 
-```{r}
-library(readxl)       # Baca file Excel
-library(dplyr)        # Manipulasi data
-library(lubridate)    # Parsing tanggal
-library(ggplot2)      # Visualisasi
-library(factoextra)   # fviz_nbclust, fviz_cluster
-library(cluster)      # silhouette()
-library(mclust)       # GMM (Gaussian Mixture Model)
-library(fpc)          # cluster.stats() — Davies-Bouldin, Calinski-Harabasz
-library(scales)       # comma() untuk format angka
-library(clusterSim)   # index.DB() untuk Davies-Bouldin Index
-library(dbscan)       # DBSCAN dan kNNdistplot()
-library(tidyr)        # pivot_longer()
+Analisis memakai paket R untuk membaca Excel, mengolah data, clustering, dan validasi.
 
+```{r}
+suppressPackageStartupMessages({
+  library(readxl)       # Baca file Excel
+  library(dplyr)        # Manipulasi data
+  library(lubridate)    # Parsing tanggal
+  library(ggplot2)      # Visualisasi
+  library(factoextra)   # fviz_nbclust, fviz_cluster
+  library(cluster)      # silhouette(), pam()
+  library(mclust)       # GMM dan adjustedRandIndex()
+  library(fpc)          # calinhara() untuk Calinski-Harabasz
+  library(clusterSim)   # index.DB() untuk Davies-Bouldin Index
+  library(dbscan)       # DBSCAN dan kNNdistplot()
+  library(tidyr)        # pivot_longer()
+})
+
+# clusterSim memuat MASS yang juga punya select()
+select <- dplyr::select
+
+biru   <- "#257de0"
+oranye <- "#f47230"
 ```
 
 # Import Dataset
 
+Dataset **Online Retail II** dari UCI Machine Learning Repository berisi 1.067.371 baris transaksi sebuah toko online di Inggris, dari 1 Desember 2009 sampai 9 Desember 2011. Satu baris adalah satu barang di dalam satu invoice. Data tersimpan dalam dua sheet Excel.
 
-Dataset **Online Retail II** dari UCI Machine Learning Repository berisi 541.909 transaksi toko online di Inggris tahun 2009–2011. Dataset tersedia dalam dua sheet Excel; kita gunakan kedua sheet dan gabungkan.
-
-> **Download:** <https://archive.uci.edu/dataset/502/online+retail+ii>  
+> **Download:** <https://archive.uci.edu/dataset/502/online+retail+ii>
 
 ```{r}
-sheet1 <- read_excel("online_retail_II.xlsx", sheet = "Year 2009-2010")
-sheet2 <- read_excel("online_retail_II.xlsx", sheet = "Year 2010-2011")
-retail  <- bind_rows(sheet1, sheet2)
+sheet1 <- read_excel("online_retail_II.xlsx", sheet = "Year 2009-2010") |>
+  mutate(Sheet = "2009-2010")
+sheet2 <- read_excel("online_retail_II.xlsx", sheet = "Year 2010-2011") |>
+  mutate(Sheet = "2010-2011")
+retail <- bind_rows(sheet1, sheet2) |>
+  rename(CustomerID = `Customer ID`)
 
-cat("Dimensi awal:", nrow(retail), "baris x", ncol(retail), "kolom\n")
-glimpse(retail)
+retail |>
+  group_by(Sheet) |>
+  summarise(Baris = n(),
+            Awal  = format(min(InvoiceDate), "%Y-%m-%d"),
+            Akhir = format(max(InvoiceDate), "%Y-%m-%d")) |>
+  knitr::kable(format.args = list(big.mark = ","),
+               caption = "Isi Kedua Sheet")
 ```
 
 ## Pemeriksaan Missing Value
-
-Sebelum data dibersihkan, dilakukan pemeriksaan nilai kosong (`NA`) pada setiap kolom. Bagian ini penting karena clustering tidak dapat bekerja dengan baik jika fitur numerik masih mengandung nilai hilang.
-
 
 ```{r}
 missing_summary <- data.frame(
   Kolom      = names(retail),
   Missing    = colSums(is.na(retail)),
-  Persentase = round(colSums(is.na(retail)) / nrow(retail) * 100, 2)
+  Persentase = round(colMeans(is.na(retail)) * 100, 2),
+  row.names  = NULL
 )
 
-knitr::kable(missing_summary,
+knitr::kable(missing_summary, format.args = list(big.mark = ","),
              caption = "Ringkasan Missing Value per Kolom")
-
-cat("Total missing value:", sum(is.na(retail)), "\n")
-cat("Missing Customer ID:", sum(is.na(retail$`Customer ID`)), "\n")
-
 ```
+
+Sekitar 23% baris tidak memiliki `Customer ID`. Baris itu tidak dapat dihubungkan ke pelanggan mana pun sehingga harus dikeluarkan. Akibatnya, hasil analisis hanya berlaku untuk pelanggan yang tercatat ID-nya.
+
+## Pemeriksaan Tumpang Tindih Antar-Sheet
+
+Kedua sheet sama-sama memuat tanggal 1 sampai 9 Desember 2010. Jika langsung digabung, transaksi pada tanggal itu terhitung dua kali.
+
+```{r}
+kolom_data   <- setdiff(names(retail), "Sheet")
+invoice_dobel <- intersect(sheet1$Invoice, sheet2$Invoice)
+
+urut <- function(x) {
+  x <- x[x$Invoice %in% invoice_dobel, setdiff(names(x), "Sheet")]
+  x <- as.data.frame(x[do.call(order, x), ])
+  rownames(x) <- NULL
+  x
+}
+
+cat("Invoice yang ada di kedua sheet :", length(invoice_dobel), "\n")
+cat("Baris pada sheet 2009-2010      :", nrow(urut(sheet1)), "\n")
+cat("Baris pada sheet 2010-2011      :", nrow(urut(sheet2)), "\n")
+cat("Isi kedua salinan sama persis   :", isTRUE(all.equal(urut(sheet1), urut(sheet2))), "\n")
+```
+
+Salinan di sheet pertama dibuang, sedangkan salinan di sheet kedua dipertahankan.
 
 # Data Cleaning
 
+Langkah pembersihan:
 
-Transaksi yang tidak valid (retur, harga/kuantitas negatif, CustomerID kosong) harus dihapus sebelum analisis.
+1. buang salinan transaksi 1 sampai 9 Desember 2010,
+2. buang baris tanpa `Customer ID`,
+3. ambil baris produk saja, yaitu `StockCode` yang diawali lima angka. Kode lain adalah ongkos kirim (`POST`, `C2`, `DOT`), koreksi manual (`M`, `ADJUST`), biaya bank, atau data uji,
+4. pisahkan pembelian (`Quantity > 0`, `Price > 0`) dari pembatalan (invoice berawalan `C`).
+
+Pembatalan **tidak langsung dibuang**, tetapi dipakai untuk mengurangi nilai belanja. Tanpa langkah ini, pesanan yang sudah dibatalkan tetap dihitung sebagai belanja.
 
 ```{r}
-retail_clean <- retail |>
-  # Hapus baris CustomerID kosong
-  filter(!is.na(`Customer ID`)) |>
-  # Hapus transaksi retur (Invoice diawali 'C')
-  filter(!grepl("^C", Invoice)) |>
-  # Pastikan Quantity dan Price positif
-  filter(Quantity > 0, Price > 0)
+tanpa_dobel <- retail |>
+  filter(!(Sheet == "2009-2010" & Invoice %in% invoice_dobel))
+ada_id <- tanpa_dobel |> filter(!is.na(CustomerID))
+produk <- ada_id |>
+  filter(grepl("^[0-9]{5}", StockCode), Price > 0) |>
+  mutate(Batal = grepl("^C", Invoice), Nilai = Quantity * Price)
 
-cat("Setelah cleaning:", nrow(retail_clean), "baris\n")
-cat("Jumlah unique customer:", n_distinct(retail_clean$`Customer ID`), "\n")
+pembelian  <- produk |> filter(!Batal, Quantity > 0)
+pembatalan <- produk |> filter(Batal)
+
+data.frame(
+  Langkah = c("Data awal", "Tanpa salinan antar-sheet", "Memiliki Customer ID",
+              "Baris produk dengan harga > 0", "  Pembelian", "  Pembatalan"),
+  Baris = c(nrow(retail), nrow(tanpa_dobel), nrow(ada_id), nrow(produk),
+            nrow(pembelian), nrow(pembatalan))
+) |>
+  knitr::kable(format.args = list(big.mark = ","), caption = "Jumlah Baris per Langkah")
+
+kembar <- duplicated(pembelian[, kolom_data])
+cat("Baris kembar di dalam invoice yang sama:", sum(kembar), "baris, GBP",
+    round(sum(pembelian$Nilai[kembar])), "\n")
+```
+
+Contoh pentingnya pembatalan: dua pesanan terbesar dalam data dibatalkan pada hari yang sama.
+
+```{r}
+produk |>
+  filter(CustomerID %in% c(12346, 16446), abs(Quantity) > 70000) |>
+  select(CustomerID, Invoice, InvoiceDate, Quantity, Price, Nilai) |>
+  arrange(CustomerID, InvoiceDate) |>
+  mutate(CustomerID = as.character(CustomerID),
+         InvoiceDate = format(InvoiceDate, "%Y-%m-%d %H:%M"), Nilai = round(Nilai)) |>
+  knitr::kable(format.args = list(big.mark = ","), caption = "Dua Pesanan Terbesar dan Pembatalannya")
 ```
 
 # Pembentukan Fitur RFM
 
-
-Data transaksi diubah menjadi **satu baris per pelanggan** menggunakan
-analisis **RFM** (Recency, Frequency, Monetary).
+Data transaksi diubah menjadi **satu baris per pelanggan**.
 
 | Fitur | Definisi |
 |---|---|
-| **Recency** | Hari sejak transaksi terakhir (lebih kecil = lebih aktif) |
-| **Frequency** | Jumlah invoice unik (lebih besar = lebih loyal) |
-| **Monetary** | Total nilai belanja dalam GBP |
+| **Recency** | Hari sejak pembelian terakhir (lebih kecil = lebih baru) |
+| **Frequency** | Jumlah invoice pembelian unik (lebih besar = lebih sering) |
+| **Monetary** | Total belanja produk dikurangi pembatalan, dalam GBP |
 
 ```{r}
+buat_rfm <- function(data, ref_date) {
+  beli <- data |>
+    filter(!Batal, Quantity > 0) |>
+    group_by(CustomerID) |>
+    summarise(Recency   = as.numeric(difftime(ref_date, max(InvoiceDate), units = "days")),
+              Frequency = n_distinct(Invoice),
+              Kotor     = sum(Nilai))
+  batal <- data |>
+    filter(Batal) |>
+    group_by(CustomerID) |>
+    summarise(Batal = sum(Nilai))
+  left_join(beli, batal, by = "CustomerID") |>
+    mutate(Monetary = Kotor + coalesce(Batal, 0))
+}
+
 # Tanggal referensi = satu hari setelah transaksi terakhir
-ref_date <- max(retail_clean$InvoiceDate, na.rm = TRUE) + days(1)
+ref_date  <- max(retail$InvoiceDate) + days(1)
+rfm_semua <- buat_rfm(produk, ref_date)
+rfm       <- rfm_semua |> filter(Monetary > 0.005)
 
-rfm <- retail_clean |>
-  mutate(TotalLine = Quantity * Price) |>
-  group_by(CustomerID = `Customer ID`) |>
-  summarise(
-    Recency   = as.numeric(difftime(ref_date,
-                                    max(InvoiceDate, na.rm = TRUE),
-                                    units = "days")),
-    Frequency = n_distinct(Invoice),
-    Monetary  = sum(TotalLine, na.rm = TRUE)
-  ) |>
-  ungroup()
-
-cat("Jumlah baris RFM:", nrow(rfm), "\n")
-summary(rfm[, c("Recency","Frequency","Monetary")])
+cat("Pelanggan dengan pembelian produk           :", nrow(rfm_semua), "\n")
+cat("Dikeluarkan karena belanja bersih nol/minus :", nrow(rfm_semua) - nrow(rfm), "\n")
+cat("Pelanggan yang dianalisis                   :", nrow(rfm), "\n\n")
+summary(rfm[, c("Recency", "Frequency", "Monetary")])
 ```
 
 ## Distribusi Fitur RFM
 
-```{r}
-par(mfrow = c(1, 3))
-hist(rfm$Recency,   breaks = 40, col = "#4E79A7", main = "Recency",
-     xlab = "Hari", ylab = "Frekuensi")
-hist(rfm$Frequency, breaks = 40, col = "#F28E2B", main = "Frequency",
-     xlab = "Invoice", ylab = "Frekuensi")
-hist(rfm$Monetary,  breaks = 40, col = "#59A14F", main = "Monetary",
-     xlab = "GBP", ylab = "Frekuensi")
+Ketiga fitur sangat menceng: sebagian kecil pelanggan memiliki nilai yang jauh lebih besar daripada yang lain. Baris bawah memperlihatkan bentuknya setelah transformasi `log1p`.
+
+```{r, fig.height=5}
+par(mfrow = c(2, 3), mar = c(4, 4, 2, 1))
+for (f in c("Recency", "Frequency", "Monetary"))
+  hist(rfm[[f]], breaks = 40, col = biru, border = "white", main = f,
+       xlab = c(Recency = "Hari", Frequency = "Invoice", Monetary = "GBP")[[f]],
+       ylab = "Pelanggan")
+for (f in c("Recency", "Frequency", "Monetary"))
+  hist(log1p(rfm[[f]]), breaks = 40, col = biru, border = "white",
+       main = paste("log1p", f), xlab = "Nilai log", ylab = "Pelanggan")
 par(mfrow = c(1, 1))
 ```
 
-# Scaling
+# Transformasi dan Scaling
 
-
-Karena nilai Monetary bisa ribuan kali lebih besar dari Recency, variabel perlu distandarisasi agar jarak antar-objek tidak didominasi satu fitur.
+Fitur ditransformasi dengan `log1p` agar pelanggan ekstrem tidak menguasai hasil, lalu distandarisasi dengan `scale()` agar ketiganya memiliki skala yang sama.
 
 ```{r}
-# Ganti bagian scaling dengan ini:
-rfm_log <- rfm |>
-  dplyr::select(Recency, Frequency, Monetary) |>
-  mutate(
-    Recency   = log1p(Recency),
-    Frequency = log1p(Frequency),
-    Monetary  = log1p(Monetary)
-  )
+skala <- function(x) {
+  scale(log1p(as.matrix(x[, c("Recency", "Frequency", "Monetary")]))) |> as.data.frame()
+}
+rfm_scaled <- skala(rfm)
+dist_rfm   <- dist(rfm_scaled)
 
-rfm_scaled <- scale(rfm_log) |> as.data.frame()
+knitr::kable(round(cor(rfm_scaled), 2), caption = "Korelasi Fitur Setelah Transformasi")
 ```
 
-# Penentuan Jumlah Cluster Optimal
+Frequency dan Monetary berkorelasi kuat (0,85). Keduanya membawa informasi yang mirip, sehingga sisi "nilai pelanggan" mendapat bobot lebih besar daripada Recency dalam perhitungan jarak.
 
+# Penentuan Jumlah Cluster
 
 ## Elbow Method
 
 ```{r}
 set.seed(16)
-fviz_nbclust(rfm_scaled, kmeans,
-             method = "wss",
-             k.max  = 10,
-             linecolor = "#4E79A7") +
-  labs(title  = "Elbow Method — Menentukan k Optimal",
-       x      = "Jumlah Cluster (k)",
-       y      = "Total Within-cluster Sum of Squares") +
+fviz_nbclust(rfm_scaled, kmeans, method = "wss", k.max = 10,
+             nstart = 25, iter.max = 300, linecolor = biru) +
+  labs(title = "Elbow Method",
+       x     = "Jumlah Cluster (k)",
+       y     = "Total Within-cluster Sum of Squares") +
   theme_bw()
 ```
 
-## Silhouette Method
+Penurunan terbesar terjadi sampai k = 2. Setelah itu kurva melandai tanpa siku yang tegas.
+
+## Silhouette Method dengan Data Pembanding
+
+Nilai silhouette tertinggi selalu ada di suatu k, termasuk pada data yang tidak memiliki kelompok. Karena itu, nilai dari data asli dibandingkan dengan **data pembanding** berupa satu gumpalan tanpa kelompok. Sebaran tiap fitur pada data pembanding sama persis dengan aslinya, dan korelasi antarfiturnya dibuat mirip.
 
 ```{r}
+k_uji <- 2:6
+
+sil_kmeans <- function(x, d = dist(x), nstart = 10) {
+  sapply(k_uji, function(k) {
+    mean(silhouette(kmeans(x, k, nstart = nstart, iter.max = 300)$cluster, d)[, 3])
+  })
+}
+
+data_pembanding <- function(x) {
+  z <- matrix(rnorm(length(as.matrix(x))), nrow(x)) %*% chol(cor(x))
+  sapply(seq_along(x), function(j) sort(x[[j]])[rank(z[, j], ties.method = "first")])
+}
+
 set.seed(16)
-fviz_nbclust(rfm_scaled, kmeans,
-             method = "silhouette",
-             k.max  = 10,
-             linecolor = "#E15759") +
-  labs(title = "Silhouette Method — Menentukan k Optimal",
-       x     = "Jumlah Cluster (k)",
-       y     = "Average Silhouette Width") +
-  theme_bw()
+sil_asli  <- sil_kmeans(rfm_scaled, dist_rfm, nstart = 25)
+sil_acak  <- replicate(20, sil_kmeans(data_pembanding(rfm_scaled), nstart = 5))
+
+tabel_k <- data.frame(
+  k          = k_uji,
+  Data.asli  = sil_asli,
+  Pembanding = rowMeans(sil_acak),
+  Maksimum   = apply(sil_acak, 1, max)
+)
+knitr::kable(tabel_k, digits = 3,
+             col.names = c("k", "Data asli", "Pembanding (rata-rata)", "Pembanding (tertinggi)"),
+             caption = "Silhouette Data Asli dan 20 Data Pembanding Tanpa Kelompok")
 ```
 
-> **Kesimpulan:** Berdasarkan plot Silhouette, jumlah cluster optimal yang dipilih
-> adalah **k = 2**. Nilai Silhouette tertinggi berada pada k = 2, sehingga pemisahan cluster paling baik secara statistik.
+```{r}
+tabel_k |>
+  select(k, `Data asli` = Data.asli, `Pembanding tanpa kelompok` = Pembanding) |>
+  pivot_longer(-k, names_to = "Data", values_to = "Silhouette") |>
+  ggplot(aes(k, Silhouette, color = Data, linetype = Data)) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 2.5) +
+  scale_color_manual(values = c(biru, oranye)) +
+  coord_cartesian(ylim = c(0, 0.5)) +
+  labs(title = "Silhouette per Jumlah Cluster", x = "Jumlah Cluster (k)",
+       y = "Average Silhouette Width", color = NULL, linetype = NULL) +
+  theme_bw() +
+  theme(legend.position = "top")
+```
+
+> **Kesimpulan:** Silhouette tertinggi memang ada di **k = 2** (0,438), tetapi data tanpa kelompok pun menghasilkan rata-rata 0,424. Selisihnya sangat kecil. Artinya, pelanggan **tidak terbagi menjadi dua kelompok alami**. Mereka membentuk satu sebaran menerus, dan clustering memotong sebaran itu menjadi beberapa bagian. Di antara k > 2, puncak berikutnya ada di **k = 4** (0,366).
+
+Dengan temuan tersebut, `k = 2` dipakai untuk membandingkan algoritma karena merupakan pilihan Silhouette Method, sedangkan `k = 4` dipakai untuk segmentasi yang lebih rinci.
 
 ```{r}
 k_opt <- 2
@@ -207,14 +310,20 @@ k_opt <- 2
 
 # Metode Clustering 1: K-Means
 
-K-Means adalah algoritma partisi yang meminimalkan jumlah kuadrat jarak
-setiap titik ke centroid klusternya.
+K-Means adalah algoritma partisi yang meminimalkan jumlah kuadrat jarak setiap titik ke centroid klusternya.
 
 ```{r}
+# Nomor cluster diurutkan agar cluster 1 selalu yang paling bernilai
+urut_cluster <- function(label, x = rfm_scaled) {
+  skor <- tapply(x$Frequency + x$Monetary - x$Recency, label, mean)
+  as.integer(factor(label, levels = names(sort(skor, decreasing = TRUE))))
+}
+
 set.seed(16)
 km_result <- kmeans(rfm_scaled, centers = k_opt, nstart = 25, iter.max = 300)
+km_result$cluster <- urut_cluster(km_result$cluster)
+rfm$Cluster_KMeans <- km_result$cluster
 
-rfm$Cluster_KMeans <- as.factor(km_result$cluster)
 cat("Ukuran tiap cluster K-Means:\n")
 print(table(rfm$Cluster_KMeans))
 ```
@@ -222,24 +331,26 @@ print(table(rfm$Cluster_KMeans))
 ## Visualisasi K-Means (PCA 2D)
 
 ```{r}
-fviz_cluster(km_result, data = rfm_scaled,
-             geom        = "point",
-             ellipse.type= "convex",
-             palette     = c("#4E79A7","#F28E2B"),
-             ggtheme     = theme_bw(),
-             main        = "Cluster Plot — K-Means (k = 2)") +
-  theme(legend.position = "right")
+plot_cluster <- function(label, judul) {
+  fviz_cluster(list(data = rfm_scaled, cluster = label), geom = "point",
+               ellipse = FALSE, shape = 19, pointsize = 0.7, alpha = 0.5,
+               show.clust.cent = FALSE,
+               palette = c(biru, oranye), ggtheme = theme_bw(), main = judul)
+}
+plot_cluster(rfm$Cluster_KMeans, "Cluster Plot: K-Means (k = 2)")
 ```
+
+Kedua cluster bersambung tanpa celah. Pelanggan yang hanya belanja satu kali berkumpul di sisi kiri grafik.
 
 # Metode Clustering 2: Gaussian Mixture Model (GMM)
 
-GMM adalah pendekatan berbasis model yang mengasumsikan setiap cluster mengikuti distribusi Gaussian. Berbeda dengan K-Means, GMM memberikan **probabilitas keanggotaan** (soft assignment) dan mampu menangkap bentuk cluster yang lebih fleksibel melalui matriks kovarians.
+GMM mengasumsikan setiap cluster mengikuti distribusi Gaussian. Berbeda dengan K-Means, GMM memberikan **probabilitas keanggotaan** (soft assignment) dan dapat menangkap bentuk cluster yang lebih fleksibel.
 
 ```{r}
 set.seed(16)
 gmm_result <- Mclust(rfm_scaled, G = k_opt, verbose = FALSE)
+rfm$Cluster_GMM <- urut_cluster(gmm_result$classification)
 
-rfm$Cluster_GMM <- as.factor(gmm_result$classification)
 cat("Model GMM terpilih:", gmm_result$modelName, "\n")
 cat("Ukuran tiap cluster GMM:\n")
 print(table(rfm$Cluster_GMM))
@@ -248,417 +359,418 @@ print(table(rfm$Cluster_GMM))
 ## Visualisasi GMM (BIC)
 
 ```{r}
-plot(gmm_result, what = "BIC",
-     main = "BIC per Model GMM")
+set.seed(16)
+gmm_bic <- mclustBIC(rfm_scaled, G = 1:9, verbose = FALSE)
+bic_terbaik <- data.frame(G = 1:9, BIC = apply(gmm_bic, 1, max, na.rm = TRUE))
+
+ggplot(bic_terbaik, aes(G, BIC)) +
+  geom_line(color = biru, linewidth = 0.8) +
+  geom_point(color = biru, size = 2.5) +
+  scale_x_continuous(breaks = 1:9) +
+  labs(title = "BIC Terbaik per Jumlah Komponen GMM",
+       x = "Jumlah Komponen", y = "BIC (lebih besar lebih baik)") +
+  theme_bw()
 ```
+
+BIC terbaik berada di batas atas yang dicoba (9 komponen), bukan di 2. Komponen tambahan dipakai untuk mengikuti bentuk sebaran, bukan untuk menemukan kelompok yang terpisah.
 
 ## Visualisasi GMM (Cluster Plot PCA 2D)
 
 ```{r}
-fviz_cluster(list(data    = rfm_scaled,
-                  cluster = gmm_result$classification),
-             geom        = "point",
-             ellipse.type= "norm",
-             palette     = c("#4E79A7","#F28E2B"),
-             ggtheme     = theme_bw(),
-             main        = "Cluster Plot — GMM (k = 2)") +
-  theme(legend.position = "right")
+plot_cluster(rfm$Cluster_GMM, "Cluster Plot: GMM (k = 2)")
 ```
 
 # Metode Clustering 3: Hierarchical Clustering
 
-Hierarchical Clustering digunakan untuk membentuk struktur kluster bertingkat. Pada analisis ini digunakan **Average Linkage** (`method = "average"`). Jumlah cluster ditentukan dengan memotong dendrogram menggunakan `cutree()` berdasarkan nilai `k_opt`.
-
+Pada analisis ini digunakan **Average Linkage**. Jumlah cluster ditentukan dengan memotong dendrogram menggunakan `cutree()`.
 
 ```{r}
-dist_rfm <- dist(rfm_scaled, method = "euclidean")
-
 hc_average <- hclust(dist_rfm, method = "average")
-rfm$Cluster_HClust <- as.factor(cutree(hc_average, k = k_opt))
+rfm$Cluster_HClust <- urut_cluster(cutree(hc_average, k = k_opt))
 
 cat("Ukuran tiap cluster Hierarchical Average Linkage:\n")
 print(table(rfm$Cluster_HClust))
-
 ```
 
-## Visualisasi Dendrogram dan Cutting Tree
+Average linkage hanya memisahkan **satu pelanggan** dari semua yang lain, yaitu 16446 yang pesanan GBP 168.470-nya dibatalkan sehingga belanja bersihnya tinggal GBP 2,90. Hasil seperti ini berguna untuk menemukan outlier, tetapi tidak dapat dipakai sebagai segmentasi.
 
+## Visualisasi Dendrogram
 
 ```{r}
-plot(hc_average,
-     labels = FALSE,
-     hang   = -1,
-     main   = "Dendrogram — Hierarchical Clustering Average Linkage")
-rect.hclust(hc_average, k = k_opt, border = c("#4E79A7", "#F28E2B"))
-
+plot(hc_average, labels = FALSE, hang = -1, xlab = "Pelanggan", sub = "",
+     main = "Dendrogram: Average Linkage")
 ```
 
 # Metode Clustering 4: Partitioning Around Medoids (K-Medoids)
 
-PAM atau K-Medoids mirip dengan K-Means, tetapi pusat cluster menggunakan objek aktual (*medoid*) sehingga lebih tahan terhadap outlier.
-
+PAM mirip dengan K-Means, tetapi pusat cluster menggunakan objek aktual (*medoid*) sehingga lebih tahan terhadap outlier.
 
 ```{r}
-set.seed(16)
 pam_result <- pam(rfm_scaled, k = k_opt)
+rfm$Cluster_PAM <- urut_cluster(pam_result$clustering)
 
-rfm$Cluster_PAM <- as.factor(pam_result$clustering)
 cat("Ukuran tiap cluster PAM / K-Medoids:\n")
 print(table(rfm$Cluster_PAM))
-
 ```
 
 ## Visualisasi PAM (PCA 2D)
 
-
 ```{r}
-fviz_cluster(pam_result,
-             data    = rfm_scaled,
-             geom    = "point",
-             palette = c("#4E79A7", "#F28E2B"),
-             ggtheme = theme_bw(),
-             main    = "Cluster Plot — PAM / K-Medoids (k = 2)") +
-  theme(legend.position = "right")
-
+plot_cluster(rfm$Cluster_PAM, "Cluster Plot: PAM / K-Medoids (k = 2)")
 ```
 
 # Metode Clustering 5: DBSCAN
 
-DBSCAN mengelompokkan data berdasarkan kepadatan titik dan dapat mendeteksi noise/outlier. Parameter utama yang perlu ditentukan adalah `eps` dan `minPts`.
-
-
+DBSCAN mengelompokkan data berdasarkan kepadatan titik dan dapat mendeteksi noise. Parameter utamanya adalah `eps` dan `minPts`.
 
 ## Penentuan `eps` dengan k-Distance Plot
 
-Plot k-distance digunakan untuk mencari titik siku (*elbow*) sebagai kandidat nilai `eps`. Nilai `eps_opt` di bawah dapat disesuaikan berdasarkan bentuk plot.
-
-
 ```{r}
 min_pts <- 4
-
-kNNdistplot(rfm_scaled, k = min_pts)
-abline(h = 0.5, lty = 2, col = "#E15759")
-title("k-Distance Plot untuk Penentuan eps DBSCAN")
-
 eps_opt <- 0.5
 
+kNNdistplot(rfm_scaled, k = min_pts)
+abline(h = eps_opt, lty = 2, col = oranye)
 ```
 
 ```{r}
 dbscan_result <- dbscan::dbscan(rfm_scaled, eps = eps_opt, minPts = min_pts)
+rfm$Cluster_DBSCAN <- dbscan_result$cluster
 
-rfm$Cluster_DBSCAN <- as.factor(dbscan_result$cluster)
-cat("Ukuran tiap cluster DBSCAN, 0 = noise:\n")
-print(table(rfm$Cluster_DBSCAN))
-
+print(table(Cluster = rfm$Cluster_DBSCAN,
+            `Belanja satu kali` = ifelse(rfm$Frequency == 1, "Ya", "Tidak"),
+            dnn = c("Cluster (0 = noise)", "Belanja satu kali")))
 ```
+
+```{r}
+uji_eps <- lapply(c(0.2, 0.3, 0.4, 0.5, 0.55, 0.6, 0.8), function(e) {
+  z <- dbscan::dbscan(rfm_scaled, eps = e, minPts = min_pts)$cluster
+  data.frame(eps = e, Cluster = max(z), Noise = sum(z == 0), Terbesar = max(table(z[z > 0])))
+}) |> bind_rows()
+knitr::kable(uji_eps, format.args = list(big.mark = ","),
+             col.names = c("eps", "Jumlah cluster", "Noise", "Anggota cluster terbesar"),
+             caption = "Pengaruh eps terhadap Hasil DBSCAN")
+```
+
+Dua cluster DBSCAN hanyalah pemisahan antara pelanggan yang **belanja satu kali** dan yang belanja lebih dari sekali. Celah di antara keduanya muncul karena Frequency adalah bilangan bulat (1, 2, 3, ...), bukan karena ada dua tipe pelanggan. Pada `eps` 0,55 celah itu sudah tertutup dan hampir semua pelanggan menjadi satu cluster.
 
 # Validasi Cluster
 
-Karena dataset ini tidak memiliki label kelas bawaan, analisis dilakukan sebagai **unsupervised learning murni**. Oleh karena itu, evaluasi tidak dapat memakai akurasi terhadap label asli. Sebagai gantinya, kualitas pembagian cluster **wajib** diukur menggunakan **Internal Criteria**, yaitu metrik yang menilai kualitas cluster hanya dari struktur data dan hasil pengelompokan.
+Dataset ini tidak memiliki label kelas, sehingga kualitas cluster dinilai dengan **Internal Criteria**.
 
-Internal Criteria yang digunakan:
-
-| Metrik | Tujuan | Arah Evaluasi |
+| Metrik | Yang diukur | Arah |
 |---|---|---|
-| Silhouette Width | Mengukur kedekatan anggota terhadap cluster sendiri dibanding cluster lain | Lebih besar lebih baik |
-| Shadow Value | Mengukur kualitas pemisahan cluster berdasarkan nilai internal `cluster.stats()` | Lebih besar lebih baik |
-| Davies-Bouldin Index | Mengukur rasio kepadatan dalam cluster dan jarak antar-cluster | Lebih kecil lebih baik |
-| Calinski-Harabasz Index | Mengukur rasio variasi antar-cluster terhadap variasi dalam cluster | Lebih besar lebih baik |
+| Silhouette Width | Kedekatan ke cluster sendiri dibanding cluster lain | Lebih besar lebih baik |
+| Shadow Value | Jarak ke centroid sendiri dibanding centroid terdekat kedua, $2d_1/(d_1+d_2)$ | Lebih kecil lebih baik |
+| Davies-Bouldin Index | Sebaran dalam cluster dibanding jarak antarcluster | Lebih kecil lebih baik |
+| Calinski-Harabasz Index | Variasi antarcluster dibanding variasi dalam cluster | Lebih besar lebih baik |
 
-Metrik-metrik tersebut digunakan untuk membandingkan semua algoritma kandidat secara objektif dan memilih hasil akhir pada `Cluster_Final`.
-
-## Silhouette Width
-
-Mengukur seberapa mirip setiap objek dengan klusternya sendiri dibanding kluster lain. Nilai mendekati **1 = baik**.
+Peringkat dihitung dari Silhouette, Davies-Bouldin, dan Calinski-Harabasz. Algoritma yang cluster terkecilnya kurang dari 5% pelanggan tidak dipilih, karena hanya memisahkan outlier. Untuk DBSCAN, noise dikeluarkan dari perhitungan.
 
 ```{r}
-dist_rfm <- dist(rfm_scaled)
+shadow_value <- function(x, label) {
+  pusat <- rowsum(as.matrix(x), label) / as.vector(table(label))
+  jarak <- sapply(seq_len(nrow(pusat)), function(i) {
+    sqrt(rowSums(sweep(as.matrix(x), 2, pusat[i, ])^2))
+  })
+  milik <- cbind(seq_along(label), as.integer(factor(label)))
+  d1 <- jarak[milik]
+  jarak[milik] <- Inf
+  mean(2 * d1 / (d1 + apply(jarak, 1, min)))
+}
 
-sil_km  <- silhouette(km_result$cluster,  dist_rfm)
-sil_gmm <- silhouette(gmm_result$classification, dist_rfm)
-
-avg_sil_km  <- mean(sil_km[, "sil_width"])
-avg_sil_gmm <- mean(sil_gmm[, "sil_width"])
-
-cat("Rata-rata Silhouette K-Means :", round(avg_sil_km,  4), "\n")
-cat("Rata-rata Silhouette GMM     :", round(avg_sil_gmm, 4), "\n")
-```
-
-```{r}
-silhouette_ringkas <- data.frame(
-  Metode     = c("K-Means", "GMM"),
-  Silhouette = c(avg_sil_km, avg_sil_gmm)
-)
-
-ggplot(silhouette_ringkas,
-       aes(x = Metode, y = Silhouette, fill = Metode)) +
-  geom_col(width = 0.55, show.legend = FALSE) +
-  geom_text(aes(label = round(Silhouette, 3)),
-            vjust = -0.4, size = 4) +
-  scale_fill_manual(values = c("#4E79A7", "#F28E2B")) +
-  scale_y_continuous(limits = c(0, max(silhouette_ringkas$Silhouette) + 0.1)) +
-  labs(title = "Perbandingan Rata-rata Silhouette",
-       x = NULL,
-       y = "Average Silhouette Width") +
-  theme_bw()
-```
-
-```{r, include=FALSE, eval=FALSE}
-plot(sil_km,  col = c("#4E79A7","#F28E2B"),
-     border   = NA, main = "Silhouette — K-Means")
-plot(sil_gmm, col = c("#4E79A7","#F28E2B"),
-     border   = NA, main = "Silhouette — GMM")
-par(mfrow = c(1, 1))
-```
-
-## Davies-Bouldin Index
-
-Mengukur rata-rata rasio dispersi dalam kluster terhadap jarak antar kluster.
-Nilai **lebih kecil = lebih baik**.
-
-```{r}
-db_km  <- index.DB(rfm_scaled, km_result$cluster)$DB
-db_gmm <- index.DB(rfm_scaled, gmm_result$classification)$DB
-
-cat("Davies-Bouldin K-Means :", round(db_km,  4), "\n")
-cat("Davies-Bouldin GMM     :", round(db_gmm, 4), "\n")
-```
-
-## Calinski-Harabasz Index
-
-Rasio varians antar-kluster terhadap varians dalam-kluster.
-Nilai **lebih besar = lebih baik**.
-
-```{r}
-stats_km  <- cluster.stats(dist_rfm, km_result$cluster)
-stats_gmm <- cluster.stats(dist_rfm, gmm_result$classification)
-
-cat("Calinski-Harabasz K-Means :", round(stats_km$ch,  2), "\n")
-cat("Calinski-Harabasz GMM     :", round(stats_gmm$ch, 2), "\n")
-```
-
-## Validasi Lengkap Semua Algoritma
-
-Bagian ini memperluas validasi internal agar mencakup K-Means, GMM, Hierarchical Clustering, PAM/K-Medoids, dan DBSCAN. Untuk DBSCAN, noise (`cluster = 0`) dikeluarkan dari perhitungan metrik internal karena noise tidak dihitung sebagai cluster evaluasi.
-
-
-```{r}
-validate_cluster <- function(cluster_label, method_name, exclude_noise = FALSE) {
-  label <- as.character(cluster_label)
-  keep  <- !is.na(label)
-
-  if (exclude_noise) {
-    keep <- keep & label != "0"
-  }
-
-  label_keep <- label[keep]
-
-  if (length(unique(label_keep)) < 2 || sum(keep) < 3) {
-    return(data.frame(
-      Metode              = method_name,
-      N                   = sum(keep),
-      Jumlah.Cluster      = length(unique(label_keep)),
-      Noise               = sum(label == "0", na.rm = TRUE),
-      Silhouette          = NA,
-      Shadow.Value        = NA,
-      Davies.Bouldin      = NA,
-      Calinski.Harabasz   = NA
-    ))
-  }
-
-  x <- as.data.frame(rfm_scaled[keep, , drop = FALSE])
-  y <- as.integer(as.factor(label_keep))
-  d <- dist(x)
-
-  sil <- mean(silhouette(y, d)[, 3])
-  st  <- cluster.stats(d, y)
-  db  <- tryCatch(index.DB(x, y)$DB, error = function(e) NA)
-
-  # Beberapa versi cluster.stats tidak menyediakan field shadow eksplisit.
-  shadow_value <- if ("shadow" %in% names(st)) {
-    st$shadow
-  } else if ("avg.silwidth" %in% names(st)) {
-    st$avg.silwidth
-  } else {
-    NA
-  }
-
+validasi <- function(label, metode) {
+  pakai <- label != 0
+  x <- rfm_scaled[pakai, ]
+  y <- as.integer(factor(label[pakai]))
   data.frame(
-    Metode              = method_name,
-    N                   = sum(keep),
-    Jumlah.Cluster      = length(unique(label_keep)),
-    Noise               = sum(label == "0", na.rm = TRUE),
-    Silhouette          = round(sil, 4),
-    Shadow.Value        = round(shadow_value, 4),
-    Davies.Bouldin      = round(db, 4),
-    Calinski.Harabasz   = round(st$ch, 2)
+    Metode   = metode,
+    Noise    = sum(!pakai),
+    Terkecil = min(table(y)),
+    Sil      = mean(silhouette(y, dist(x))[, 3]),
+    Shad     = shadow_value(x, y),
+    DB       = index.DB(x, y)$DB,
+    CH       = fpc::calinhara(x, y)
   )
 }
 
-validasi_semua <- bind_rows(
-  validate_cluster(rfm$Cluster_KMeans, "K-Means"),
-  validate_cluster(rfm$Cluster_GMM, "GMM"),
-  validate_cluster(rfm$Cluster_HClust, "Hierarchical Average"),
-  validate_cluster(rfm$Cluster_PAM, "PAM / K-Medoids"),
-  validate_cluster(rfm$Cluster_DBSCAN, "DBSCAN", exclude_noise = TRUE)
-) |>
-  mutate(
-    Rank.Silhouette        = ifelse(is.na(Silhouette), Inf, min_rank(desc(Silhouette))),
-    Rank.Davies.Bouldin    = ifelse(is.na(Davies.Bouldin), Inf, min_rank(Davies.Bouldin)),
-    Rank.Calinski.Harabasz = ifelse(is.na(Calinski.Harabasz), Inf, min_rank(desc(Calinski.Harabasz))),
-    Rank.Total             = Rank.Silhouette + Rank.Davies.Bouldin + Rank.Calinski.Harabasz
-  ) |>
-  arrange(Rank.Total, desc(Silhouette), Davies.Bouldin, desc(Calinski.Harabasz))
-
-cluster_candidates <- list(
-  "K-Means"              = rfm$Cluster_KMeans,
-  "GMM"                  = rfm$Cluster_GMM,
-  "Hierarchical Average" = rfm$Cluster_HClust,
-  "PAM / K-Medoids"      = rfm$Cluster_PAM,
-  "DBSCAN"               = rfm$Cluster_DBSCAN
+kandidat <- list(
+  "K-Means"    = rfm$Cluster_KMeans,
+  "GMM"        = rfm$Cluster_GMM,
+  "HClust Avg" = rfm$Cluster_HClust,
+  "PAM"        = rfm$Cluster_PAM,
+  "DBSCAN"     = rfm$Cluster_DBSCAN
 )
+
+validasi_semua <- Map(validasi, kandidat, names(kandidat)) |>
+  bind_rows() |>
+  mutate(Rank  = min_rank(desc(Sil)) + min_rank(DB) + min_rank(desc(CH)),
+         Layak = ifelse(Terkecil >= 0.05 * nrow(rfm), "Ya", "Tidak")) |>
+  arrange(desc(Layak), Rank)
+
+validasi_semua |>
+  mutate(across(c(Sil, Shad, DB), ~ sprintf("%.3f", .x)), CH = round(CH)) |>
+  knitr::kable(align = "lrrrrrrrl", format.args = list(big.mark = ","),
+               caption = "Validasi Internal Semua Algoritma (k = 2)")
 
 best_method <- validasi_semua$Metode[1]
-rfm$Cluster_Final <- as.factor(cluster_candidates[[best_method]])
-
-validasi_laporan <- validasi_semua |>
-  mutate(
-    Metode = recode(
-      Metode,
-      "Hierarchical Average" = "HClust Avg",
-      "PAM / K-Medoids" = "PAM"
-    )
-  ) |>
-  dplyr::select(
-    Metode,
-    N,
-    K = Jumlah.Cluster,
-    Noise,
-    Sil = Silhouette,
-    Shad = Shadow.Value,
-    DB = Davies.Bouldin,
-    CH = Calinski.Harabasz,
-    Rank = Rank.Total
-  )
-
-knitr::kable(
-  validasi_laporan,
-  align = "lrrrrrrrr",
-  format.args = list(big.mark = ","),
-  caption = "Rangkuman Validasi Internal dan Pemilihan Algoritma Terbaik"
-)
-
-cat("Algoritma clustering terbaik yang dipilih:", best_method, "\n")
-cat("Ukuran cluster final:\n")
-print(table(rfm$Cluster_Final))
-
+cat("Algoritma yang dipilih:", best_method, "\n")
 ```
 
-> **Interpretasi:** Metode dengan Silhouette lebih tinggi, Calinski-Harabasz lebih besar, dan Davies Bouldin lebih kecil dianggap menghasilkan cluster yang lebih kompak dan terpisah dengan baik.
+> **Interpretasi:** K-Means unggul tipis atas PAM, dan keduanya memberi pembagian yang hampir sama. HClust memiliki Silhouette dan Davies-Bouldin terbaik hanya karena menyisihkan outlier. Metrik ini hanya menunjukkan algoritma mana yang memotong data paling rapi, bukan bukti bahwa kelompoknya alami.
 
+## Kesesuaian Antar-Algoritma
 
-## Tabel Kontingensi Antar-Algoritma
-
-Tabel kontingensi digunakan untuk melihat kesesuaian hasil cluster antar metode. Pada bagian ini, hasil dari **algoritma terpilih** dibandingkan dengan algoritma lainnya. Semua algoritma diperlakukan sebagai kandidat yang setara.
-
+Adjusted Rand Index (ARI) bernilai 1 jika dua pembagian sama persis dan sekitar 0 jika kesesuaiannya setara tebakan acak.
 
 ```{r}
-kontingensi_list <- lapply(names(cluster_candidates), function(metode) {
-  if (metode == best_method) {
-    return(NULL)
-  }
-
-  as.data.frame.matrix(
-    table(
-      Cluster_Final = rfm$Cluster_Final,
-      Pembanding    = as.factor(cluster_candidates[[metode]])
-    )
-  ) |>
-    tibble::rownames_to_column("Cluster_Final") |>
-    mutate(Metode.Pembanding = metode, .before = 1)
-})
-
-kontingensi_ringkas <- bind_rows(kontingensi_list)
-
-knitr::kable(
-  kontingensi_ringkas,
-  caption = "Tabel Kontingensi Cluster Final terhadap Algoritma Pembanding",
-  format.args = list(big.mark = ",")
-)
-
+data.frame(
+  Pembanding = setdiff(names(kandidat), best_method),
+  ARI = sapply(setdiff(names(kandidat), best_method),
+               function(m) adjustedRandIndex(kandidat[[best_method]], kandidat[[m]])),
+  row.names = NULL
+) |>
+  knitr::kable(digits = 2, caption = paste("Kesesuaian", best_method, "dengan Algoritma Lain"))
 ```
 
----
+## Kestabilan K-Means
 
-# Profil Cluster
-
-Cluster yang digunakan untuk interpretasi adalah `Cluster_Final`, yaitu hasil dari algoritma terbaik berdasarkan tabel validasi internal semua algoritma.
-
+K-Means diulang pada 50 sampel bootstrap. Centroid dari tiap sampel dipakai untuk membagi semua pelanggan, lalu hasilnya dibandingkan dengan pembagian asli.
 
 ```{r}
-profil <- rfm |>
-  group_by(Cluster_Final) |>
-  summarise(
-    N         = n(),
-    Recency   = round(mean(Recency),   1),
-    Frequency = round(mean(Frequency), 1),
-    Monetary  = round(mean(Monetary),  0)
-  )
-knitr::kable(profil, align = "lrrrr",
+ke_centroid <- function(x, pusat) {
+  jarak <- sapply(seq_len(nrow(pusat)), function(i) colSums((t(x) - pusat[i, ])^2))
+  max.col(-jarak, ties.method = "first")
+}
+
+set.seed(16)
+x_mat <- as.matrix(rfm_scaled)
+lapply(c(2, 4), function(k) {
+  asli <- kmeans(x_mat, k, nstart = 25, iter.max = 300)$cluster
+  ari <- replicate(50, {
+    i <- sample(nrow(x_mat), replace = TRUE)
+    adjustedRandIndex(asli, ke_centroid(x_mat, kmeans(x_mat[i, ], k, nstart = 10, iter.max = 300)$centers))
+  })
+  data.frame(k = k, Median = median(ari), P5 = unname(quantile(ari, 0.05)))
+}) |>
+  bind_rows() |>
+  knitr::kable(digits = 2, col.names = c("k", "ARI median", "ARI persentil ke-5"),
+               caption = "Kestabilan K-Means pada 50 Sampel Bootstrap")
+```
+
+Pembagiannya stabil untuk kedua nilai k. Stabil berarti garis potongnya konsisten, bukan berarti kelompoknya terpisah.
+
+\newpage
+
+# Profil Segmen
+
+Karena fitur sangat menceng, profil memakai **median**, bukan rata-rata. Kolom pangsa belanja menunjukkan sumbangan tiap segmen terhadap total belanja bersih.
+
+## Dua Segmen (k = 2)
+
+```{r}
+buat_profil <- function(data, kolom) {
+  data |>
+    group_by(Segmen = .data[[kolom]]) |>
+    summarise(N         = n(),
+              Recency   = round(median(Recency)),
+              Frequency = median(Frequency),
+              Belanja   = sum(Monetary),
+              Monetary  = round(median(Monetary))) |>
+    mutate(Pelanggan = sprintf("%.1f%%", 100 * N / sum(N)),
+           Belanja   = sprintf("%.1f%%", 100 * Belanja / sum(Belanja))) |>
+    select(Segmen, N, Recency, Frequency, Monetary, Pelanggan, Belanja)
+}
+
+rfm$Segmen2 <- factor(kandidat[[best_method]], labels = c("Lebih aktif", "Kurang aktif"))
+buat_profil(rfm, "Segmen2") |>
+  knitr::kable(align = "lrrrrrr", format.args = list(big.mark = ","),
+               col.names = c("Segmen", "N", "Recency", "Frequency", "Monetary",
+                             "% pelanggan", "% belanja"),
+               caption = "Profil Median Dua Segmen")
+```
+
+## Empat Segmen (k = 4)
+
+Nama segmen ditentukan dari profilnya, bukan dari nomor cluster yang dapat berubah.
+
+```{r}
+nama_segmen <- c("Pelanggan inti", "Aktif, belanja kecil", "Mulai menjauh", "Lama tidak belanja")
+
+bagi_empat <- function(x) {
+  km <- kmeans(x, 4, nstart = 25, iter.max = 300)
+  p  <- as.data.frame(km$centers)
+  inti  <- which.max(p$Frequency)
+  lama  <- which.min(p$Monetary)
+  sisa  <- setdiff(1:4, c(inti, lama))
+  aktif <- sisa[which.min(p$Recency[sisa])]
+  jauh  <- setdiff(sisa, aktif)
+  factor(match(km$cluster, c(inti, aktif, jauh, lama)), levels = 1:4, labels = nama_segmen)
+}
+
+set.seed(16)
+rfm$Segmen4 <- bagi_empat(rfm_scaled)
+buat_profil(rfm, "Segmen4") |>
+  knitr::kable(align = "lrrrrrr", format.args = list(big.mark = ","),
+               col.names = c("Segmen", "N", "Recency", "Frequency", "Monetary",
+                             "% pelanggan", "% belanja"),
+               caption = "Profil Median Empat Segmen")
+```
+
+```{r}
+knitr::kable(as.data.frame.matrix(table(rfm$Segmen4, rfm$Segmen2)),
              format.args = list(big.mark = ","),
-             caption     = "Profil Rata-rata RFM per Cluster")
+             caption = "Hubungan Empat Segmen dengan Dua Segmen")
 ```
 
-## Visualisasi Profil Radar / Bar
+Pembagian dua segmen memotong dua segmen tengah hampir di tengah-tengahnya, sehingga pelanggan yang mulai menjauh tidak terlihat sebagai segmen tersendiri.
 
-```{r}
-profil_long <- profil |>
-  tidyr::pivot_longer(cols = c(Recency, Frequency, Monetary),
-                      names_to  = "Metric",
-                      values_to = "Value") |>
-  # Normalisasi 0-1 per metrik untuk perbandingan
-  group_by(Metric) |>
-  mutate(ValueNorm = (Value - min(Value)) / (max(Value) - min(Value) + 1e-9)) |>
-  ungroup()
+```{r, fig.height=3.8}
+rfm |>
+  group_by(Segmen4) |>
+  summarise(Pelanggan = n(), Belanja = sum(Monetary)) |>
+  mutate(across(c(Pelanggan, Belanja), ~ 100 * .x / sum(.x))) |>
+  pivot_longer(-Segmen4, names_to = "Ukuran", values_to = "Persen") |>
+  mutate(Ukuran = factor(Ukuran, levels = c("Pelanggan", "Belanja"))) |>
+  ggplot(aes(Persen, factor(Segmen4, levels = rev(nama_segmen)), fill = Ukuran)) +
+  geom_col(position = position_dodge2(width = 0.8, reverse = TRUE, padding = 0.08), width = 0.75) +
+  geom_text(aes(label = sprintf("%.0f%%", Persen)), hjust = -0.2, size = 3.3,
+            position = position_dodge2(width = 0.75, reverse = TRUE)) +
+  scale_fill_manual(values = c(biru, oranye)) +
+  scale_x_continuous(limits = c(0, 100)) +
+  labs(title = "Pangsa Pelanggan dan Pangsa Belanja per Segmen",
+       x = "Persen dari total", y = NULL, fill = NULL) +
+  theme_bw() +
+  theme(legend.position = "top")
+```
 
-ggplot(profil_long, aes(x = Cluster_Final, y = ValueNorm, fill = Cluster_Final)) +
-  geom_col(show.legend = FALSE) +
-  facet_wrap(~ Metric, scales = "free_y") +
-  scale_fill_manual(values = c("#4E79A7","#F28E2B")) +
-  labs(title = "Profil RFM per Cluster (ternormalisasi 0–1)",
-       x     = "Cluster",
-       y     = "Nilai Ternormalisasi") +
+```{r, fig.height=3.8}
+rfm |>
+  select(Segmen4, Recency, Frequency, Monetary) |>
+  pivot_longer(-Segmen4, names_to = "Fitur", values_to = "Nilai") |>
+  mutate(Fitur = factor(Fitur, levels = c("Recency", "Frequency", "Monetary"),
+                        labels = c("Recency (hari)", "Frequency (invoice)", "Monetary (GBP)"))) |>
+  ggplot(aes(Nilai, factor(Segmen4, levels = rev(nama_segmen)))) +
+  geom_boxplot(fill = "#cce3fd", color = "#0e3d7e", outlier.size = 0.4, outlier.alpha = 0.3) +
+  facet_wrap(~ Fitur, scales = "free_x") +
+  scale_x_log10(labels = scales::label_number(scale_cut = scales::cut_short_scale())) +
+  labs(title = "Sebaran RFM per Segmen (skala log)", x = NULL, y = NULL) +
   theme_bw()
 ```
 
-## Interpretasi Setiap Cluster
+# Uji pada Periode Berikutnya
 
-Berikut interpretasi bisnis berdasarkan rata-rata RFM untuk 2 cluster
-berdasarkan output `profil`:
+Internal Criteria tidak menjawab apakah segmen berguna. Untuk mengujinya, RFM dan cluster dibentuk **hanya dari transaksi sebelum tanggal potong**, lalu dilihat berapa pelanggan yang membeli lagi dalam 90 hari sesudahnya.
 
-```{r, results='asis'}
-interp <- data.frame(
-  Cluster    = c("1","2"),
-  Segmen     = c("Pelanggan Aktif / Bernilai Tinggi",
-                 "Pelanggan Tidak Aktif / Bernilai Rendah"),
-  Deskripsi  = c(
-    "Recency rendah, Frequency tinggi, dan Monetary tinggi; pelanggan masih aktif serta memberikan nilai transaksi besar.",
-    "Recency tinggi, Frequency rendah, dan Monetary rendah; pelanggan cenderung tidak aktif dan kontribusi transaksi lebih kecil."
-  ),
-  Rekomendasi = c(
-    "Pertahankan dengan program loyalitas, rekomendasi personal, dan penawaran eksklusif.",
-    "Lakukan kampanye reaktivasi, diskon terbatas, dan reminder produk yang relevan."
-  ),
-  stringsAsFactors = FALSE
-)
+Kolom AUC mengukur kemampuan mengurutkan pelanggan yang membeli lagi di atas yang tidak: 0,5 setara tebakan acak dan 1 berarti sempurna. Sebagai pembanding dipakai **skor RFM kuintil**, yaitu jumlah skor 1 sampai 5 dari tiap fitur tanpa clustering.
 
-for (i in seq_len(nrow(interp))) {
-  cat("### Cluster ", interp$Cluster[i], ": ", interp$Segmen[i], "\n\n", sep = "")
-  cat("**Deskripsi:** ", interp$Deskripsi[i], "\n\n", sep = "")
-  cat("**Rekomendasi:** ", interp$Rekomendasi[i], "\n\n", sep = "")
+```{r}
+auc <- function(skor, y) {
+  r <- rank(skor)
+  (sum(r[y]) - sum(y) * (sum(y) + 1) / 2) / (sum(y) * sum(!y))
 }
+
+uji_periode <- function(potong) {
+  potong <- as.POSIXct(potong, tz = "UTC")
+  awal   <- buat_rfm(filter(produk, InvoiceDate < potong), potong) |> filter(Monetary > 0.005)
+  lanjut <- pembelian |>
+    filter(InvoiceDate >= potong, InvoiceDate < potong + days(90)) |>
+    distinct(CustomerID)
+  x    <- skala(awal)
+  beli <- awal$CustomerID %in% lanjut$CustomerID
+  set.seed(16)
+  seg2 <- urut_cluster(kmeans(x, 2, nstart = 25, iter.max = 300)$cluster, x)
+  seg4 <- bagi_empat(x)
+  skor <- ntile(-awal$Recency, 5) + ntile(awal$Frequency, 5) + ntile(awal$Monetary, 5)
+  list(
+    auc = data.frame(Potong = format(potong, "%Y-%m-%d"), N = nrow(awal),
+                     Beli = sprintf("%.0f%%", 100 * mean(beli)),
+                     K2 = auc(-seg2, beli), K4 = auc(-as.integer(seg4), beli),
+                     Skor = auc(skor, beli)),
+    laju = data.frame(Potong = format(potong, "%Y-%m-%d"),
+                      t(sprintf("%.0f%%", 100 * tapply(beli, seg4, mean))))
+  )
+}
+
+hasil_uji <- lapply(c("2010-12-09", "2011-03-09", "2011-06-09", "2011-09-09"), uji_periode)
+
+bind_rows(lapply(hasil_uji, `[[`, "auc")) |>
+  knitr::kable(digits = 3, align = "lrrrrr", format.args = list(big.mark = ","),
+               col.names = c("Tanggal potong", "Pelanggan", "Membeli lagi",
+                             "AUC k = 2", "AUC k = 4", "AUC skor RFM"),
+               caption = "Kemampuan Segmen Mengurutkan Pembeli 90 Hari Berikutnya")
 ```
 
-> **Catatan:** Label segmen di atas bersifat indikatif. Sesuaikan dengan
-> nilai aktual pada tabel `profil` yang muncul saat knit.
+```{r}
+bind_rows(lapply(hasil_uji, `[[`, "laju")) |>
+  knitr::kable(align = "lrrrr", col.names = c("Tanggal potong", nama_segmen),
+               caption = "Persentase Pelanggan yang Membeli Lagi dalam 90 Hari")
+```
+
+Yang terlihat dari uji ini:
+
+- Empat segmen lebih baik daripada dua segmen di keempat tanggal potong.
+- **Pelanggan inti** selalu paling sering membeli lagi (72% sampai 84%) dan **lama tidak belanja** selalu paling jarang (11% sampai 20%).
+- Urutan dua segmen tengah tidak selalu sama. Pada potongan Desember 2010, segmen *mulai menjauh* justru lebih banyak membeli lagi daripada segmen *aktif, belanja kecil*.
+- **Skor RFM sederhana tetap lebih baik** dalam mengurutkan pelanggan. Kelebihan clustering di sini adalah segmen yang mudah dijelaskan, bukan ketepatan prediksi.
+
+# Dampak Pembersihan Data
+
+Tabel berikut membandingkan hasil bila data hanya dibersihkan secara sederhana (invoice pembatalan dibuang, tetapi pesanan asalnya, salinan antar-sheet, dan kode nonproduk tetap dihitung) dengan hasil pada laporan ini.
+
+```{r}
+rfm_dasar <- retail |>
+  filter(!is.na(CustomerID), !grepl("^C", Invoice), Quantity > 0, Price > 0) |>
+  group_by(CustomerID) |>
+  summarise(Recency   = as.numeric(difftime(ref_date, max(InvoiceDate), units = "days")),
+            Frequency = n_distinct(Invoice),
+            Monetary  = sum(Quantity * Price))
+
+x_dasar <- skala(rfm_dasar)
+set.seed(16)
+rfm_dasar$K2 <- urut_cluster(kmeans(x_dasar, 2, nstart = 25, iter.max = 300)$cluster, x_dasar)
+rfm_dasar$K4 <- as.integer(bagi_empat(x_dasar))
+
+data.frame(
+  Ukuran    = c("Pelanggan", "Total belanja (GBP)", "Silhouette k = 2"),
+  Sederhana = c(format(nrow(rfm_dasar), big.mark = ","),
+                format(round(sum(rfm_dasar$Monetary)), big.mark = ","),
+                sprintf("%.3f", mean(silhouette(rfm_dasar$K2, dist(x_dasar))[, 3]))),
+  Laporan   = c(format(nrow(rfm), big.mark = ","),
+                format(round(sum(rfm$Monetary)), big.mark = ","),
+                sprintf("%.3f", sil_asli[1]))
+) |>
+  knitr::kable(align = "lrr", col.names = c("Ukuran", "Pembersihan sederhana", "Laporan ini"),
+               caption = "Dampak Pembersihan terhadap Hasil")
+
+gabung <- inner_join(rfm_dasar, rfm, by = "CustomerID")
+cat("Pelanggan yang pindah segmen, k = 2:", sum(gabung$K2 != as.integer(gabung$Segmen2)), "\n")
+cat("Pelanggan yang pindah segmen, k = 4:", sum(gabung$K4 != as.integer(gabung$Segmen4)), "\n")
+```
+
+Pembersihan sederhana menghitung belanja sekitar GBP 1,33 juta (8%) terlalu tinggi dibanding belanja produk bersih. Selisih itu berasal dari ongkos kirim dan koreksi manual, pesanan yang dibatalkan, dan transaksi yang terhitung dua kali. Pembagian segmen hampir tidak berubah karena transformasi log meredam nilai ekstrem, tetapi angka nilai belanja per pelanggan menjadi lebih benar.
+
+# Kesimpulan
+
+1. Pelanggan membentuk **satu sebaran menerus**, bukan kelompok yang terpisah alami. Silhouette 0,438 pada k = 2 hampir sama dengan data tanpa kelompok (0,424).
+2. Di antara lima algoritma, **K-Means** memberi pembagian paling rapi pada k = 2, tipis di atas PAM. DBSCAN hanya memisahkan pelanggan yang belanja satu kali, dan average linkage hanya menyisihkan satu pelanggan ekstrem.
+3. Segmentasi tetap berguna sebagai alat bantu. Pembagian **empat segmen** stabil dan dapat membedakan peluang pelanggan membeli lagi.
+4. Belanja sangat terpusat: pelanggan inti hanya 20% dari pelanggan, tetapi menyumbang 74% belanja bersih.
+
+| Segmen | Ciri | Usulan tindakan |
+|---|---|---|
+| Pelanggan inti | Baru belanja, sering, nilai besar | Jaga layanan dan stok, program loyalitas |
+| Aktif, belanja kecil | Baru belanja, tetapi jarang dan nilainya kecil | Dorong pembelian berikutnya dengan rekomendasi produk |
+| Mulai menjauh | Pernah bernilai sedang, sekitar setengah tahun tidak belanja | Prioritas kampanye reaktivasi |
+| Lama tidak belanja | Umumnya sekali belanja, lebih dari setahun lalu | Pengingat berbiaya rendah |
+
+Usulan tindakan belum diuji. Pengaruhnya perlu diukur, misalnya dengan uji A/B.
+
+## Keterbatasan
+
+- Sekitar 23% baris tidak memiliki `Customer ID` dan tidak ikut dianalisis.
+- Baris kembar di dalam invoice yang sama dipertahankan karena dapat berarti barang yang sama dicatat dua kali secara sah.
+- Sebagian pembatalan berasal dari pembelian sebelum Desember 2009 yang tidak ada di data, sehingga belanja bersih beberapa pelanggan sedikit terlalu rendah.
+- Pelanggan yang baru bergabung memiliki waktu lebih singkat untuk mengumpulkan Frequency dan Monetary.
+- Penjualan toko ini ramai menjelang akhir tahun, sehingga Recency dan peluang membeli lagi dipengaruhi musim.
+- Data berasal dari satu toko pada 2009 sampai 2011. Hasilnya tidak otomatis berlaku untuk toko lain.

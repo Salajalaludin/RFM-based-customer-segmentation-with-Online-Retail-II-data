@@ -1,18 +1,24 @@
 # Segmentasi Pelanggan Online Retail II dengan RFM dan Clustering
 
-Proyek ini melakukan segmentasi pelanggan pada dataset **Online Retail II** menggunakan pendekatan **RFM** (*Recency, Frequency, Monetary*) dan beberapa algoritma clustering. Karena dataset tidak memiliki label kelas bawaan, analisis ini termasuk **unsupervised learning murni**. Hasil akhir dipilih secara objektif melalui **Internal Criteria**, bukan berdasarkan satu algoritma yang ditentukan manual.
+Proyek ini mengelompokkan pelanggan pada dataset **Online Retail II** berdasarkan **RFM** (*Recency, Frequency, Monetary*), membandingkan lima algoritma clustering, lalu menguji apakah segmennya berguna pada periode berikutnya.
+
+**Hasil singkat:**
+
+- Pelanggan membentuk **satu sebaran menerus**, bukan kelompok yang terpisah alami. Silhouette pada `k = 2` adalah 0,438, sedangkan data pembanding tanpa kelompok menghasilkan 0,424.
+- **K-Means** memberi pembagian paling rapi dan stabil di antara lima algoritma.
+- **Empat segmen** lebih berguna daripada dua. Pelanggan inti (20% pelanggan) menyumbang 74% belanja, dan 72% sampai 84% dari mereka membeli lagi dalam 90 hari.
+- Untuk sekadar mengurutkan pelanggan, **skor RFM sederhana lebih baik** daripada segmen hasil clustering.
 
 ## Daftar Isi
 
 - [Ringkasan Proyek](#ringkasan-proyek)
-- [Dataset](#dataset)
+- [Dataset dan Pembersihan](#dataset-dan-pembersihan)
 - [Fitur RFM](#fitur-rfm)
-- [Alur Analisis](#alur-analisis)
-- [Algoritma Clustering](#algoritma-clustering)
-- [Validasi Cluster](#validasi-cluster)
-- [Rangkuman Hasil Validasi](#rangkuman-hasil-validasi)
-- [Interpretasi Cluster Final](#interpretasi-cluster-final)
-- [External Criteria](#external-criteria)
+- [Jumlah Cluster](#jumlah-cluster)
+- [Perbandingan Algoritma](#perbandingan-algoritma)
+- [Segmen Pelanggan](#segmen-pelanggan)
+- [Uji pada Periode Berikutnya](#uji-pada-periode-berikutnya)
+- [Keterbatasan](#keterbatasan)
 - [Struktur File](#struktur-file)
 - [Cara Menjalankan](#cara-menjalankan)
 - [Output](#output)
@@ -22,141 +28,111 @@ Proyek ini melakukan segmentasi pelanggan pada dataset **Online Retail II** meng
 | Komponen | Keterangan |
 |---|---|
 | Dataset | Online Retail II |
-| Periode data | 2009-2011 |
+| Periode data | 1 Desember 2009 - 9 Desember 2011 |
 | Unit analisis | Pelanggan |
-| Data awal | 1.067.371 transaksi |
-| Data setelah cleaning | 805.549 transaksi |
-| Customer unik | 5.878 pelanggan |
-| Data RFM | 5.878 pelanggan |
-| Jumlah cluster (`k`) | `k = 2` |
+| Data awal | 1.067.371 baris transaksi |
+| Setelah pembersihan | 788.187 baris pembelian dan 17.641 baris pembatalan |
+| Pelanggan yang dianalisis | 5.832 |
 | Algoritma terpilih | K-Means |
+| Jumlah cluster | `k = 2` untuk membandingkan algoritma, `k = 4` untuk segmentasi |
 
-Pemilihan `k = 2` didasarkan pada **Silhouette Method**, karena nilai rata-rata silhouette tertinggi berada pada `k = 2`. Dengan jumlah cluster ini, segmentasi dapat dibaca sebagai dua kelompok besar pelanggan: pelanggan lebih aktif/bernilai tinggi dan pelanggan kurang aktif/bernilai rendah.
+## Dataset dan Pembersihan
 
-## Dataset
+File `online_retail_II.xlsx` berisi dua sheet, yaitu `Year 2009-2010` dan `Year 2010-2011`. Sumber: [UCI Machine Learning Repository](https://archive.uci.edu/dataset/502/online+retail+ii).
 
-Dataset yang digunakan adalah file:
+Langkah pembersihan:
 
-```text
-online_retail_II.xlsx
-```
+1. **Salinan antar-sheet dibuang.** Kedua sheet sama-sama memuat transaksi 1 sampai 9 Desember 2010, sebanyak 22.523 baris yang isinya sama persis.
+2. **Baris tanpa `Customer ID` dibuang**, sekitar 23% data.
+3. **Hanya baris produk yang dipakai.** Ongkos kirim, koreksi manual, biaya bank, dan data uji dikeluarkan.
+4. **Pembatalan mengurangi nilai belanja.** Contohnya, pelanggan 16446 memesan senilai GBP 168.470 lalu membatalkannya 12 menit kemudian.
 
-File tersebut berisi dua sheet transaksi:
-
-```text
-Year 2009-2010
-Year 2010-2011
-```
-
-Kedua sheet digabungkan sebelum dilakukan preprocessing. Data kemudian dibersihkan dengan menghapus:
-
-- transaksi tanpa `Customer ID`,
-- transaksi retur atau invoice yang diawali huruf `C`,
-- transaksi dengan `Quantity <= 0`,
-- transaksi dengan `Price <= 0`.
+Dibanding pembersihan sederhana (membuang baris tanpa ID dan invoice berawalan `C` saja), total belanja turun dari GBP 17,74 juta menjadi GBP 16,41 juta. Pembagian segmen hampir tidak berubah (81 pelanggan pindah segmen pada `k = 4`).
 
 ## Fitur RFM
 
-RFM digunakan untuk mengubah data transaksi menjadi data pelanggan. Setiap pelanggan direpresentasikan oleh tiga fitur utama:
-
 | Fitur | Deskripsi | Interpretasi |
 |---|---|---|
-| Recency | Selisih hari sejak transaksi terakhir pelanggan | Semakin kecil, pelanggan semakin aktif |
-| Frequency | Jumlah invoice unik pelanggan | Semakin besar, pelanggan semakin sering bertransaksi |
-| Monetary | Total nilai belanja pelanggan | Semakin besar, pelanggan semakin bernilai |
+| Recency | Hari sejak pembelian terakhir | Semakin kecil, semakin baru berbelanja |
+| Frequency | Jumlah invoice pembelian unik | Semakin besar, semakin sering berbelanja |
+| Monetary | Belanja produk dikurangi pembatalan (GBP) | Semakin besar, semakin bernilai |
 
-Sebelum clustering, fitur RFM ditransformasi dan distandarisasi menggunakan `scale()` agar perbedaan skala antarfitur tidak mendominasi perhitungan jarak.
+Fitur ditransformasi dengan `log1p()` lalu distandarisasi dengan `scale()`.
 
-## Alur Analisis
+## Jumlah Cluster
 
-1. Import dua sheet transaksi dari file Excel.
-2. Gabungkan data transaksi 2009-2010 dan 2010-2011.
-3. Periksa missing value (`NA`).
-4. Bersihkan transaksi tidak valid.
-5. Bentuk fitur RFM pada level pelanggan.
-6. Transformasi dan scaling fitur RFM.
-7. Tentukan jumlah cluster optimal menggunakan Elbow Method dan Silhouette Method.
-8. Jalankan beberapa algoritma clustering.
-9. Validasi hasil clustering menggunakan Internal Criteria.
-10. Pilih algoritma terbaik ke dalam variabel `Cluster_Final`.
-11. Interpretasikan profil cluster berdasarkan rata-rata RFM.
+Silhouette dibandingkan dengan 20 data pembanding yang tidak memiliki kelompok, tetapi sebaran tiap fiturnya sama dan korelasinya mirip.
 
-## Algoritma Clustering
+| k | Data asli | Pembanding (rata-rata) | Pembanding (tertinggi) |
+|---:|---:|---:|---:|
+| 2 | 0,438 | 0,424 | 0,428 |
+| 3 | 0,348 | 0,334 | 0,341 |
+| 4 | 0,366 | 0,354 | 0,360 |
+| 5 | 0,346 | 0,335 | 0,340 |
+| 6 | 0,333 | 0,312 | 0,320 |
 
-| Algoritma | Keterangan | Fungsi R |
-|---|---|---|
-| K-Means | Clustering berbasis centroid | `kmeans()` |
-| Gaussian Mixture Model | Clustering berbasis model probabilistik | `Mclust()` |
-| Hierarchical Average | Clustering hierarkis dengan average linkage | `hclust(method = "average")`, `cutree()` |
-| PAM / K-Medoids | Clustering berbasis medoid | `pam()` |
-| DBSCAN | Clustering berbasis kepadatan dan deteksi noise | `dbscan()`, `kNNdistplot()` |
+Nilai tertinggi ada di `k = 2`, tetapi selisihnya dengan data pembanding sangat kecil. Clustering di sini memotong sebaran yang menerus, bukan menemukan kelompok alami.
 
-Semua algoritma diperlakukan sebagai kandidat. Hasil akhir dipilih berdasarkan kualitas validasi, bukan berdasarkan urutan pembahasan algoritma.
+## Perbandingan Algoritma
 
-## Validasi Cluster
+Semua algoritma dibandingkan pada `k = 2`.
 
-Karena dataset ini tidak memiliki label kelas bawaan, hasil clustering tidak dapat dinilai menggunakan akurasi terhadap label asli. Oleh karena itu, proyek ini **wajib menggunakan Internal Criteria** untuk menilai kualitas pembagian kelompok secara objektif.
+| Metode | Noise | Cluster terkecil | Silhouette | Shadow | Davies-Bouldin | Calinski-Harabasz | Rank | Layak |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **K-Means** | 0 | 2.323 | 0,438 | 0,574 | 0,969 | 6.144 | 5 | Ya |
+| PAM | 0 | 2.620 | 0,429 | 0,577 | 0,985 | 5.994 | 8 | Ya |
+| GMM | 0 | 1.812 | 0,298 | 0,651 | 1,090 | 3.117 | 11 | Ya |
+| DBSCAN | 57 | 1.594 | 0,276 | 0,688 | 1,139 | 2.840 | 14 | Ya |
+| HClust Average | 0 | 1 | 0,556 | 0,465 | 0,371 | 7 | 7 | Tidak |
 
-Internal Criteria yang digunakan:
+- Silhouette dan Calinski-Harabasz: lebih besar lebih baik. Shadow dan Davies-Bouldin: lebih kecil lebih baik.
+- `Rank` adalah jumlah peringkat Silhouette, Davies-Bouldin, dan Calinski-Harabasz.
+- HClust tidak layak karena hanya memisahkan satu pelanggan dari semua yang lain.
+- DBSCAN hanya memisahkan pelanggan yang belanja satu kali dari yang belanja lebih dari sekali.
 
-| Metrik | Arah Evaluasi | Fungsi R |
-|---|---|---|
-| Silhouette Width | Lebih besar lebih baik | `silhouette()` |
-| Shadow Value | Lebih besar lebih baik | `cluster.stats()` |
-| Davies-Bouldin Index | Lebih kecil lebih baik | `index.DB()` |
-| Calinski-Harabasz Index | Lebih besar lebih baik | `cluster.stats()` |
+## Segmen Pelanggan
 
-Keterangan singkatan pada tabel hasil:
+Angka RFM adalah median. Nama segmen ditentukan dari profilnya, bukan dari nomor cluster.
 
-| Singkatan | Arti |
-|---|---|
-| `Sil` | Silhouette Width |
-| `Shad` | Shadow Value |
-| `DB` | Davies-Bouldin Index |
-| `CH` | Calinski-Harabasz Index |
-| `Rank` | Total ranking dari metrik internal |
+| Segmen | Pelanggan | Recency (hari) | Frequency | Monetary (GBP) | % pelanggan | % belanja | Usulan tindakan |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Pelanggan inti | 1.189 | 17 | 13 | 4.814 | 20,4% | 73,6% | Jaga layanan dan stok, program loyalitas |
+| Aktif, belanja kecil | 1.254 | 24 | 3 | 710 | 21,5% | 6,3% | Rekomendasi produk untuk pembelian berikutnya |
+| Mulai menjauh | 1.442 | 184 | 4 | 1.439 | 24,7% | 16,4% | Prioritas kampanye reaktivasi |
+| Lama tidak belanja | 1.947 | 402 | 1 | 268 | 33,4% | 3,7% | Pengingat berbiaya rendah |
 
-Notebook dan Rmd membuat tabel `validasi_semua`, lalu menghitung ranking untuk tiap metrik:
+Usulan tindakan belum diuji dan pengaruhnya perlu diukur, misalnya dengan uji A/B.
 
-```text
-Rank.Silhouette
-Rank.Davies.Bouldin
-Rank.Calinski.Harabasz
-Rank.Total
-```
+## Uji pada Periode Berikutnya
 
-Algoritma dengan `Rank.Total` terbaik dipilih sebagai `Cluster_Final`. Pada hasil saat ini, algoritma yang terpilih adalah **K-Means**.
+Segmen dibentuk hanya dari transaksi sebelum tanggal potong, lalu dicek siapa yang membeli lagi dalam 90 hari sesudahnya. AUC 0,5 setara tebakan acak dan 1 berarti sempurna.
 
-## Rangkuman Hasil Validasi
+| Tanggal potong | AUC `k = 2` | AUC `k = 4` | AUC skor RFM kuintil |
+|---|---:|---:|---:|
+| 9 Desember 2010 | 0,720 | 0,727 | 0,784 |
+| 9 Maret 2011 | 0,715 | 0,746 | 0,779 |
+| 9 Juni 2011 | 0,731 | 0,774 | 0,803 |
+| 9 September 2011 | 0,704 | 0,749 | 0,782 |
 
-| Metode | N | K | Noise | Sil | Shad | DB | CH | Rank |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| K-Means | 5.878 | 2 | 0 | 0.4381 | 0.4381 | 0.9693 | 6205.27 | 5 |
-| HClust Avg | 5.878 | 2 | 0 | 0.5815 | 0.5815 | 0.7459 | 151.62 | 7 |
-| PAM | 5.878 | 2 | 0 | 0.4340 | 0.4340 | 0.9765 | 6161.99 | 8 |
-| GMM | 5.878 | 2 | 0 | 0.2924 | 0.2924 | 1.0982 | 3056.20 | 11 |
-| DBSCAN | 5.819 | 2 | 59 | 0.2784 | 0.2784 | 1.1334 | 2902.03 | 14 |
+Persentase pelanggan yang membeli lagi:
 
-DBSCAN menghasilkan 59 data noise. Untuk validasi internal DBSCAN, data noise (`cluster = 0`) dikeluarkan dari perhitungan metrik agar evaluasi hanya membandingkan anggota cluster.
+| Tanggal potong | Pelanggan inti | Aktif, belanja kecil | Mulai menjauh | Lama tidak belanja |
+|---|---:|---:|---:|---:|
+| 9 Desember 2010 | 72% | 25% | 35% | 11% |
+| 9 Maret 2011 | 80% | 40% | 37% | 15% |
+| 9 Juni 2011 | 81% | 44% | 33% | 12% |
+| 9 September 2011 | 84% | 55% | 47% | 20% |
 
-Berdasarkan total ranking internal, **K-Means** dipilih sebagai hasil akhir karena memiliki kombinasi metrik terbaik secara keseluruhan.
+Dua segmen tengah tidak selalu berurutan sama, sehingga perbedaan di antara keduanya perlu dibaca dengan hati-hati.
 
-## Interpretasi Cluster Final
+## Keterbatasan
 
-Interpretasi dilakukan berdasarkan profil rata-rata RFM pada `Cluster_Final`.
-
-| Pola RFM | Makna Segmen | Rekomendasi |
-|---|---|---|
-| Recency rendah, Frequency tinggi, Monetary tinggi | Pelanggan aktif dan bernilai tinggi | Program loyalitas, rekomendasi personal, penawaran eksklusif |
-| Recency tinggi, Frequency rendah, Monetary rendah | Pelanggan kurang aktif atau bernilai rendah | Kampanye reaktivasi, diskon terbatas, reminder produk |
-
-Nomor cluster dapat berubah tergantung hasil algoritma, sehingga interpretasi sebaiknya selalu membaca tabel profil RFM, bukan hanya angka label cluster.
-
-## External Criteria
-
-External Criteria seperti **Cluster Accuracy**, **Cluster Purity**, dan **Rand Index** hanya dapat digunakan jika tersedia label asli. Karena dataset ini tidak memiliki label asli segmentasi pelanggan, bagian tersebut bersifat opsional/template.
-
-Jika label asli tersedia, Rand Index dapat dihitung dengan package `clusterCrit`.
+- Hasil hanya berlaku untuk pelanggan yang memiliki `Customer ID`.
+- Sebagian pembatalan berasal dari pembelian sebelum Desember 2009 yang tidak ada di data.
+- Pelanggan baru memiliki waktu lebih singkat untuk mengumpulkan Frequency dan Monetary.
+- Penjualan ramai menjelang akhir tahun, sehingga Recency dan peluang membeli lagi dipengaruhi musim.
+- Dataset tidak memiliki label asli, sehingga akurasi, purity, dan Rand Index terhadap label tidak dapat dihitung.
+- Data berasal dari satu toko pada 2009 sampai 2011.
 
 ## Struktur File
 
@@ -185,17 +161,12 @@ install.packages(c(
   "mclust",
   "fpc",
   "scales",
+  "tidyr",
   "clusterSim",
   "dbscan",
   "knitr",
   "rmarkdown"
 ))
-```
-
-Package opsional untuk external validation:
-
-```r
-install.packages("clusterCrit")
 ```
 
 Render laporan dari R:
@@ -212,10 +183,4 @@ online_retail_II_SMLpraUAS.ipynb
 
 ## Output
 
-Output proyek:
-
-```text
-online_retail_II_SMLpraUAS.pdf
-```
-
-Laporan berisi proses import data, preprocessing, pembentukan RFM, penentuan jumlah cluster, perbandingan algoritma clustering, validasi cluster, visualisasi, dan interpretasi segmentasi pelanggan.
+`online_retail_II_SMLpraUAS.pdf` adalah laporan lengkap hasil render Rmd. Notebook berisi analisis yang sama beserta kodenya.
